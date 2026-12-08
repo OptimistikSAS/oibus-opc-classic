@@ -24,11 +24,13 @@ jobs:
         with:
           node-version-file: package.json
 
-      - name: Build the .NET helper
-        run: dotnet build -c Release
-
       - name: Install npm dependencies
         run: npm ci
+
+      # The same self-contained, compressed single-file publish as publish.yml, so a change that
+      # breaks the release build (an SDK update, a csproj change) fails on its pull request.
+      - name: Build the .NET helper
+        run: npm run build:runtimes
 
       - name: Build the TypeScript package
         run: npm run build
