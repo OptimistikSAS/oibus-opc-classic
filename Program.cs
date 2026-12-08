@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Globalization;
+using System.Text;
 using System.Text.Json.Nodes;
 using Opc;
 using DAServer = Opc.Da.Server;
@@ -18,8 +19,14 @@ var servers = new ConcurrentDictionary<string, Opc.Server>();
 var lastOperationByConnection = new ConcurrentDictionary<string, Task>();
 var stdoutLock = new object();
 
+// Requests and responses are lines of UTF-8 JSON, as Node.js writes and reads them. Console.In and Console.Out use the
+// code page of the console instead (437, 850...): a non-ASCII host, server name or item id (an accented tag name, the
+// "¥" an HDA server may end its branch names with) would reach the server garbled.
+var stdin = new StreamReader(Console.OpenStandardInput(), new UTF8Encoding(false));
+var stdout = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false));
+
 string? line;
-while ((line = Console.In.ReadLine()) != null)
+while ((line = stdin.ReadLine()) != null)
 {
     if (line.Length == 0)
     {
@@ -88,8 +95,8 @@ void WriteResponse(JsonObject response, string? requestId)
     }
     lock (stdoutLock)
     {
-        Console.Out.WriteLine(response.ToJsonString());
-        Console.Out.Flush();
+        stdout.WriteLine(response.ToJsonString());
+        stdout.Flush();
     }
 }
 
@@ -312,8 +319,47 @@ JsonObject HandleBrowse(string id, JsonObject request)
 
 JsonArray BrowseDaNodes(DAServer server, string nodeId, bool recursive)
 {
-    var browseElements = server.Browse(new ItemIdentifier(nodeId), new Opc.Da.BrowseFilters(), out _);
+    var browseElements = BrowseDaLevel(server, nodeId);
     return ToNodeArray(browseElements, e => e.Name, e => e.ItemName, e => e.IsItem, e => e.HasChildren, child => BrowseDaNodes(server, child, recursive), recursive);
+}
+
+// The elements of one DA branch, every page of them: a DA 3.0 server may split a branch in several pages even when no
+// maximum is asked, the next ones fetched with BrowseNext until it returns no position. A page may be empty (a server
+// bounding the time of each call). A server telling there is more without a continuation point starts over at
+// BrowseNext: a page of elements all seen already ends the browse, and so do too many empty pages in a row.
+Opc.Da.BrowseElement[] BrowseDaLevel(DAServer server, string nodeId)
+{
+    const int maxEmptyPages = 100;
+    var elements = new List<Opc.Da.BrowseElement>();
+    var seen = new HashSet<(string?, string?)>();
+    var emptyPages = 0;
+    var page = server.Browse(new ItemIdentifier(nodeId), new Opc.Da.BrowseFilters(), out var position);
+    try
+    {
+        while (true)
+        {
+            var added = 0;
+            foreach (var element in page ?? [])
+            {
+                if (seen.Add((element.ItemName, element.Name)))
+                {
+                    elements.Add(element);
+                    added++;
+                }
+            }
+            var pageSize = page?.Length ?? 0;
+            emptyPages = pageSize == 0 ? emptyPages + 1 : 0;
+            if (position == null || (pageSize > 0 && added == 0) || emptyPages > maxEmptyPages)
+            {
+                return elements.ToArray();
+            }
+            page = server.BrowseNext(ref position);
+        }
+    }
+    finally
+    {
+        position?.Dispose();
+    }
 }
 
 JsonArray BrowseHdaNodes(HDAServer server, string nodeId, bool recursive)
@@ -341,10 +387,14 @@ JsonArray BrowseHdaNodes(HDAServer server, string nodeId, bool recursive)
 // Shared tree-building shape for DA's Opc.Da.BrowseElement[] and HDA's Opc.Hda.BrowseElement[] —
 // same fields on both (Name/ItemName/IsItem/HasChildren), just two unrelated types, so this takes
 // field accessors instead of a common interface.
+//
+// An element the server gives no id for (the HDA wrapper leaves it null when it can't move into a branch or get the id
+// of an item) is left out: it can be neither read nor browsed, and browsing it as "" would browse the root again, a
+// recursive browse never ending.
 JsonArray ToNodeArray<T>(
     T[]? browseElements,
     Func<T, string> getName,
-    Func<T, string> getItemName,
+    Func<T, string?> getItemName,
     Func<T, bool> getIsItem,
     Func<T, bool> getHasChildren,
     Func<string, JsonArray> browseChildren,
@@ -360,6 +410,10 @@ JsonArray ToNodeArray<T>(
     {
         var hasChildren = getHasChildren(element);
         var itemName = getItemName(element);
+        if (string.IsNullOrEmpty(itemName))
+        {
+            continue;
+        }
         nodes.Add(new JsonObject
         {
             ["name"] = getName(element),
