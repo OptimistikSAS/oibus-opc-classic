@@ -205,8 +205,10 @@ server's own `GetStatus()`) is gathered once on `connect` and carried on every `
 
 ## Development
 
-Requires Windows, the .NET 10 SDK, and the Node/npm versions pinned in `package.json`'s `engines`
-field. The OPC Foundation's .NET API/RCW sources come from a git submodule, so clone with
+Requires Windows, the .NET 10 SDK, and the Node/npm versions pinned in `package.json`'s `devEngines`
+field. They are not pinned in `engines`, which is published and checked when the package is installed: pnpm skips an
+optional dependency whose `engines` do not match, so an exact pin there silently drops the package from an application
+built with another Node version. The OPC Foundation's .NET API/RCW sources come from a git submodule, so clone with
 submodules (or initialize them in an existing checkout):
 
 ```bash
