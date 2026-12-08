@@ -1,6 +1,6 @@
 {
   "name": "@oibus/opc-classic",
-  "version": "0.3.0",
+  "version": "1.0.0",
   "description": "Windows-only OPC Classic (DA/HDA) driver for OIBus. Spawns and multiplexes connections over a bundled .NET helper (OPC Foundation® OpcNetApi/OpcComRcw DCOM interop, MIT) via a stdio JSON protocol.",
   "license": "EUPL-1.2",
   "author": "Optimistik SAS",
