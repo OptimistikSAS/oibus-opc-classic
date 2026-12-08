@@ -170,11 +170,15 @@ server object already carries that information.
   invalid or missing value degrades to "raw"/"no resampling" rather than throwing.
 
 **Browse** (flat or recursive node listing, for both DA and HDA) is included too, confirmed working
-live, including recursive descent into branch nodes.
+live, including recursive descent into branch nodes. `""` browses the root, and the `nodeId` of a returned node
+browses its children: a node id is passed back as the server returned it (an HDA server may end its branch ids
+with a delimiter of its own, such as Matrikon's `¥`). A DA branch the server returns in several pages is read in
+full (`BrowseNext`). A node the server gives no id for is left out, since it can be neither read nor browsed.
 
 ## Protocol
 
-Newline-delimited JSON on stdin/stdout, requests/responses correlated by `requestId`. `ok` only ever
+Newline-delimited UTF-8 JSON on stdin/stdout (whatever the code page of the console), requests/responses
+correlated by `requestId`. `ok` only ever
 appears on `connect`/`disconnect`; `read`/`browse` carry no `ok` at all — `error`'s presence is the
 only failure signal, `values`/`nodes`' presence the only success signal (one bulk call either
 succeeds outright or fails outright, so there's nothing partial to report through a separate field).
