@@ -67,7 +67,7 @@ terms for those components, not by this package.
 ## .NET runtime
 
 The helper is published self-contained, so each `OIBusOpcClassicWindows.exe` embeds the .NET
-runtime (`Microsoft.NETCore.App`, .NET 10), licensed under the MIT License:
+runtime (`Microsoft.NETCore.App`, .NET 11), licensed under the MIT License:
 
 ```text
 The MIT License (MIT)

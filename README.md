@@ -52,11 +52,12 @@ const values = await connection.read('2024-01-01T00:00:00Z', '2024-01-02T00:00:0
 await connection.disconnect();
 ```
 
-## Framework: net10.0-windows
+## Framework: net11.0-windows
 
-The helper targets `net10.0-windows` (.NET 10, LTS) and builds the OPC Foundation's `OpcNetApi`,
+The helper targets `net11.0-windows` (.NET 11) and builds the OPC Foundation's `OpcNetApi`,
 `OpcNetApi.Com` and `OpcComRcw` from source via `ProjectReference`s into the
-`vendor/OPC-Classic-CoreComponents` submodule, which multi-target `net10.0-windows` among others.
+`vendor/OPC-Classic-CoreComponents` submodule. Those multi-target up to `net10.0-windows`, which the
+.NET 11 helper references as is.
 
 The live testing described below against a Matrikon OPC Simulation server was done with an earlier
 `net9.0-windows` build that used third-party NuGet repackagings (`Quick.OpcNetApi` & co.) of the
@@ -209,7 +210,7 @@ server's own `GetStatus()`) is gathered once on `connect` and carried on every `
 
 ## Development
 
-Requires Windows, the .NET 10 SDK, and the Node/npm versions pinned in `package.json`'s `devEngines`
+Requires Windows, the .NET 11 SDK, and the Node/npm versions pinned in `package.json`'s `devEngines`
 field. They are not pinned in `engines`, which is published and checked when the package is installed: pnpm skips an
 optional dependency whose `engines` do not match, so an exact pin there silently drops the package from an application
 built with another Node version. The OPC Foundation's .NET API/RCW sources come from a git submodule, so clone with
@@ -228,7 +229,7 @@ submodule updates).
 npm install             # dev dependencies (typescript, tsx, @types/node)
 npm run build           # tsc -> dist/index.js + dist/index.d.ts
 npm test                 # runs src/**/*.spec.ts against a fake child process (no real OPC server needed)
-dotnet build             # compiles the .NET helper for quick local testing (bin/Debug/net10.0-windows/...)
+dotnet build             # compiles the .NET helper for quick local testing (bin/Debug/net11.0-windows/...)
 ```
 
 `dotnet build` is enough to iterate on the .NET side quickly, but its output isn't in the layout
@@ -236,7 +237,7 @@ dotnet build             # compiles the .NET helper for quick local testing (bin
 
 - Point `resolveOpcBinaryPath()` at the `dotnet build` output directly, for fast iteration:
   ```bash
-  $env:OIBUS_OPC_CLASSIC_WINDOWS_BINARY = "$(pwd)\bin\Debug\net10.0-windows\OIBusOpcClassicWindows.exe"
+  $env:OIBUS_OPC_CLASSIC_WINDOWS_BINARY = "$(pwd)\bin\Debug\net11.0-windows\OIBusOpcClassicWindows.exe"
   ```
 - Or build a real self-contained binary into `runtimes/win-x64/`, matching what a published install
   actually ships (see [Release](#release) below):
