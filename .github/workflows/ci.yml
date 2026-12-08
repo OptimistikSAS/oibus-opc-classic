@@ -7,7 +7,7 @@ on:
 
 jobs:
   build-and-test:
-    # The helper targets net10.0-windows and talks to OPC servers over DCOM, which only exists on Windows.
+    # The helper targets net11.0-windows and talks to OPC servers over DCOM, which only exists on Windows.
     runs-on: windows-latest
 
     steps:
