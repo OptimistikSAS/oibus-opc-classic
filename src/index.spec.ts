@@ -269,6 +269,39 @@ describe('OpcBridge', () => {
     await assert.rejects(pending, { message: 'spawn ENOENT' });
   });
 
+  it('starts the helper again after a spawn that failed', async () => {
+    const bridge = createBridge();
+    const failed = bridge.send({ command: 'read', id: 'a' });
+    lastChild.emit('error', new Error('spawn EACCES'));
+    await assert.rejects(failed, { message: 'spawn EACCES' });
+
+    const pending = bridge.send({ command: 'read', id: 'a' });
+    assert.strictEqual(spawnMock.mock.calls.length, 2);
+    lastChild.respond({ requestId: lastChild.lastRequest().requestId, values: [] });
+    assert.deepStrictEqual((await pending).values, []);
+  });
+
+  it('resolves the binary, which checks it, before each start', async () => {
+    process.env.OIBUS_OPC_CLASSIC_WINDOWS_BINARY = 'first.exe';
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const bridge = new OpcBridge(undefined, spawnMock as any);
+      const pending = bridge.send({ command: 'read', id: 'a' });
+      process.env.OIBUS_OPC_CLASSIC_WINDOWS_BINARY = 'second.exe';
+      lastChild.emit('exit', 1, null);
+      await assert.rejects(pending);
+      const stopped = assert.rejects(bridge.send({ command: 'read', id: 'a' }));
+      bridge.stop();
+      await stopped;
+      assert.deepStrictEqual(
+        spawnMock.mock.calls.map(call => call.arguments[0]),
+        ['first.exe', 'second.exe']
+      );
+    } finally {
+      delete process.env.OIBUS_OPC_CLASSIC_WINDOWS_BINARY;
+    }
+  });
+
   it('stop() kills the process and rejects anything still pending', async () => {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const bridge = new OpcBridge('binary.exe', spawnMock as any);
@@ -458,6 +491,27 @@ describe('OpcConnection', () => {
     assert.strictEqual(request.resampling, '1h');
     lastChild.respond({ ...request, error: 'OPC RPC broken' });
     await assert.rejects(readPromise, { message: 'OPC RPC broken' });
+  });
+
+  it('read() resolves with the values it has when items failed, and gives their errors to onItemErrors', async () => {
+    const connectPromise = OpcConnection.connect('localhost', 'Some.Server', 'hda');
+    lastChild.respond({ requestId: lastChild.lastRequest().requestId, ok: true, serverInfo: {} });
+    const connection = await connectPromise;
+    const itemErrors = [{ nodeId: 'B', error: 'E_FAIL (0x80004005)' }];
+    const values = [{ nodeId: 'A', timestamp: '2024-01-01T00:00:00.000Z', value: '1', quality: '0xC0' }];
+
+    const withoutOption = connection.read('start', 'end', ['A', 'B']);
+    lastChild.respond({ requestId: lastChild.lastRequest().requestId, values, itemErrors });
+    assert.deepStrictEqual(await withoutOption, values);
+
+    const onItemErrors = mock.fn();
+    const withOption = connection.read('start', 'end', ['A', 'B'], { onItemErrors });
+    lastChild.respond({ requestId: lastChild.lastRequest().requestId, values, itemErrors });
+    assert.deepStrictEqual(await withOption, values);
+    assert.deepStrictEqual(
+      onItemErrors.mock.calls.map(call => call.arguments),
+      [[itemErrors]]
+    );
   });
 
   it('read() rejects once the connection is closed', async () => {

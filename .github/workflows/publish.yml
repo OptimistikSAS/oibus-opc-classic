@@ -27,6 +27,22 @@ jobs:
         with:
           node-version-file: package.json
 
+      # Against mistakes only: whoever can push a tag can also change this file on the tagged commit. The tag rules of the
+      # repository and the approval of the "npm" environment are what protects the package (see "Release" in README.md).
+      - name: Check that the tag is on main and matches the version of package.json
+        shell: bash
+        run: |
+          git fetch --quiet --no-tags origin main
+          if ! git merge-base --is-ancestor HEAD FETCH_HEAD; then
+            echo "::error::$GITHUB_REF_NAME is not on main"
+            exit 1
+          fi
+          version="$(node -p "require('./package.json').version")"
+          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::$GITHUB_REF_NAME does not match the version of package.json ($version)"
+            exit 1
+          fi
+
       - name: Install npm dependencies
         run: npm ci
 
@@ -60,6 +76,7 @@ jobs:
   publish:
     needs: build
     runs-on: ubuntu-latest
+    environment: npm
     permissions:
       id-token: write # required for npm Trusted Publishing (OIDC) — no NPM_TOKEN secret needed
 

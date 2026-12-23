@@ -54,13 +54,25 @@ export interface OpcConnectOptions {
 export interface OpcRequestOptions {
   /**
    * Time the server may take to answer, in ms: each time, for a request made of several calls (each page of an HDA read,
-   * each branch of a recursive browse), whatever the time of the whole request. Not set or 0: no timeout.
+   * each part of a browse), whatever the time of the whole request. Not set or 0: no timeout.
    */
   timeout?: number;
 }
 
-/** Except for `timeout`, HDA-only parameters for `read()` — ignored entirely by the helper for a DA connection. */
+/** An item the server could not read, or not entirely */
+export interface OpcItemError {
+  nodeId: string;
+  error: string;
+}
+
+/** Except for `timeout` and `onItemErrors`, HDA-only parameters for `read()` — ignored entirely by the helper for a DA connection. */
 export interface OpcHdaReadOptions extends OpcRequestOptions {
+  /**
+   * Called before `read()` resolves when some items failed, with the error of each of them. `read()` resolves with the values
+   * it has either way, those read from a failed item before its error included: without this option, nothing tells that
+   * values are missing.
+   */
+  onItemErrors?: (errors: Array<OpcItemError>) => void;
   aggregate?: string;
   resampling?: string;
   maxReadValues?: number;
@@ -77,8 +89,8 @@ export interface OpcNode {
 
 /**
  * `ok` only ever appears on `connect`/`disconnect` responses. `read`/`browse` carry no `ok` at all —
- * `error`'s presence is the only failure signal: a single bulk call either succeeds outright or
- * fails outright, so there's nothing partial to report through a separate field.
+ * `error`'s presence is the only failure signal of the whole call. The items of a `read` that failed on their own are in
+ * `itemErrors`, next to the values of the other ones.
  */
 interface OpcResponse {
   requestId?: string;
@@ -88,6 +100,7 @@ interface OpcResponse {
   progress?: boolean;
   serverInfo?: OpcServerInfo;
   values?: Array<OpcRawValue>;
+  itemErrors?: Array<OpcItemError>;
   nodes?: Array<OpcNode>;
 }
 
@@ -278,7 +291,7 @@ export class OpcBridge {
   private stderr = '';
 
   constructor(
-    private readonly binaryPath: string = resolveOpcBinaryPath(),
+    private readonly binaryPath?: string,
     private readonly spawnFn: typeof spawn = spawn
   ) {}
 
@@ -362,7 +375,8 @@ export class OpcBridge {
     }
     this.startupError = null;
     this.stderr = '';
-    const child = this.spawnFn(this.binaryPath, [], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+    // Resolved before each start: an extracted copy may have been altered since the previous one
+    const child = this.spawnFn(this.binaryPath ?? resolveOpcBinaryPath(), [], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
     this.child = child;
 
     const splitter = new LineSplitter();
@@ -399,7 +413,12 @@ export class OpcBridge {
       if (this.child !== child) {
         return;
       }
-      this.startupError = error;
+      if (child.pid === undefined) {
+        // It never started: the next request tries again
+        this.child = null;
+      } else {
+        this.startupError = error;
+      }
       this.failAll(error);
     });
     child.on('exit', (code, signal) => {
@@ -533,25 +552,27 @@ export class OpcConnection {
   /**
    * `nodeIds` is a flat list of exact OPC item ids — no name/type needed on the wire, since a
    * consuming application already knows which identifier it asked for: one given twice is read once.
-   * Except for `timeout`, `options` only matters for an HDA connection (aggregate/resampling/paging).
+   * Except for `timeout` and `onItemErrors`, `options` only matters for an HDA connection (aggregate/resampling/paging).
    *
-   * Returns just the raw values found — no `ok` envelope: one bulk read either succeeds (with
-   * however many values it found, including a proper HDA read's own internal pagination) or fails
-   * outright, so there's nothing partial to report through a separate field. On failure the
-   * rejection's `message` is the OPC/DCOM error text; logging it is left to the caller. A result
-   * larger than 256 MB is refused.
+   * Returns just the raw values found — no `ok` envelope. On failure the rejection's `message` is the
+   * OPC/DCOM error text; logging it is left to the caller. When the server only fails some of the items
+   * (an unknown one, for instance), the read resolves with the values of the other ones: give `onItemErrors`
+   * to know which ones failed. A result larger than 256 MB is refused.
    */
   async read(startTime: string, endTime: string, nodeIds: Array<string>, options: OpcHdaReadOptions = {}): Promise<Array<OpcRawValue>> {
     if (this.closed) {
       throw new Error('Connection is closed');
     }
-    const { timeout, ...readOptions } = options;
+    const { timeout, onItemErrors, ...readOptions } = options;
     const response = await this.bridge.send(
       { command: 'read', id: this.id, startTime, endTime, items: nodeIds, ...readOptions },
       answerLimit(timeout, 'Read', options.intervalReadDelay ?? DEFAULT_INTERVAL_READ_DELAY)
     );
     if (response.error) {
       throw new Error(response.error);
+    }
+    if (response.itemErrors?.length) {
+      onItemErrors?.(response.itemErrors);
     }
     return response.values ?? [];
   }
@@ -567,7 +588,10 @@ export class OpcConnection {
     return response.nodes ?? [];
   }
 
-  /** Closes the connection. What it is still running gets 10 s to end, then is given up: its promise rejects. */
+  /**
+   * Closes the connection. What it is still running stops after its current call to the server, which gets 10 s to end, then
+   * is given up: its promise rejects.
+   */
   async disconnect(): Promise<void> {
     if (this.closed) {
       return;
