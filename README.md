@@ -308,30 +308,92 @@ JSON commands at the built exe (see [Protocol](#protocol) above).
 
 ## Release
 
-Releases are cut by pushing a `v*` tag (e.g. `v0.1.1`) — see `.github/workflows/publish.yml`. That
-workflow has two jobs, so that nothing installed from npm ever runs with the right to publish:
+Releases are made from GitHub, without running or tagging anything on a computer. As in OIBus,
+[release-please](https://github.com/googleapis/release-please) prepares the version and the changelog in a
+**release pull request** (`.github/workflows/release-please.yml`). Merging it starts the **Publish** workflow
+(`.github/workflows/publish.yml`), which publishes this version on npm, after an approval on GitHub and one on npm,
+and creates a GitHub release holding the same package.
+
+### Publish a version
+
+1. **Merge the release pull request**, named `chore(main): release <version>`. It is opened, then updated, each
+   time a `fix` or a `feat` is merged into `main`, and changes `package.json`, `package-lock.json` and
+   `CHANGELOG.md`. Click **Approve workflows to run** in it to start the CI, then approve and merge it.
+2. **Approve on GitHub**: a reviewer of the `npm` environment approves the `publish` job, which stages the
+   version on npm.
+3. **Approve on npm**: a maintainer approves the version with two-factor authentication, in the Staged Packages
+   tab of npmjs.com. npm then scans it for malware: it can be installed after about 5 minutes, sometimes more.
+4. **Nothing more to do**: once npm serves the package, the workflow creates the `v*` tag and the GitHub
+   release, with the package and the changelog of the version.
+
+The workflow can also be started by hand, to try again after a failure: in **Actions > Publish**, click **Run
+workflow** on `main`. It publishes all that is on `main`, including what the changelog does not list yet.
+
+Do not change the version, the changelog or the tags by hand: a change of `CHANGELOG.md` starts the workflow, which
+refuses a version that already has a tag.
+
+### Choose the version
+
+The version is computed from the [Conventional Commits](https://www.conventionalcommits.org) merged since the last
+release: a `fix` bumps the patch, a `feat` the minor, and a breaking change (`feat!`, `fix!`...) the major. Other
+types (`ci`, `docs`, `chore`...) do not open a release pull request by themselves.
+
+To choose it instead, run the workflow in **Actions > Release pull request** with the version, e.g. `1.1.0-beta.0`,
+then merge the pull request before anything else: the next change merged into `main` brings back the computed
+version. A pre-release version goes to the `next` dist-tag of npm instead of `latest`. After one, type the final
+version in the same way. When nothing but the version changes, merge a commit with the footer
+`Release-As: <version>` instead, since release-please needs a commit to release.
+
+### When something goes wrong
+
+| What happens                                    | What to do                                                                 |
+| ----------------------------------------------- | -------------------------------------------------------------------------- |
+| The version is already on npm                   | Merge the release pull request first: npm never accepts a version twice    |
+| The tag already exists                          | Have an administrator delete it if it was created by mistake               |
+| No release pull request is opened               | Check that a `fix` or a `feat` was merged, and that the last one is published |
+| `publish` cannot authenticate on npm            | Compare the trusted publisher with the settings below                      |
+| `github-release` stops after waiting one hour   | Approve the version on npm, then re-run this job within 7 days             |
+| npm blocks the version after its scan           | Appeal from the notification of npm: no tag or release is created          |
+| The staged version must not be released         | Reject it on npm, cancel the workflow, merge the fix and start it by hand  |
+| A faulty version has been released              | Deprecate it with `npm deprecate`, and publish a fixed one                 |
+
+### Settings it relies on
+
+On GitHub, in the settings of the repository:
+
+- **Environments > `npm`**: required reviewers, deployments from the `main` branch only, no bypass for the
+  administrators.
+- **Rules**: `main` only changes through a reviewed pull request that passes the CI, and a `v*` tag cannot be
+  moved or deleted. The workflow has to be allowed to create these tags.
+- **Actions > General**: read-only workflow token by default, and GitHub Actions allowed to create pull requests,
+  for the release pull request.
+
+On npmjs.com, in the settings of the package:
+
+- **Trusted publisher**: GitHub Actions, repository `OptimistikSAS/oibus-opc-classic`, workflow `publish.yml`,
+  environment `npm`, allowed to stage a version but not to publish it directly. The environment and the
+  allowed actions can be edited. Another repository or workflow file needs a new publisher, which expires when
+  it has not published within 2 days: create it right before a release.
+- **Publishing access**: two-factor authentication required, and tokens that bypass it disallowed.
+
+In the settings of the `oibus` organization, two-factor authentication is enforced for its members.
+
+### How the workflow is built
+
+It has three jobs, so that nothing installed from npm ever runs with the right to publish:
 
 - `build`, on a Windows runner, with read access only:
   1. `npm run build:runtimes` — runs `build:win-x64` (a plain `dotnet publish -r win-x64
      --self-contained -p:PublishSingleFile=true -o runtimes/win-x64`), so the same command can be run
      locally to reproduce exactly what CI ships.
   2. `npm run build` (the TypeScript side), then the unit tests.
-  3. `npm pack`: the tarball is handed over to the next job.
+  3. `npm pack`: the tarball is handed over to the next jobs.
 - `publish`, which holds the OIDC token of npm Trusted Publishing: it installs nothing, and only runs
-  `npm publish` on this tarball (scoped public package — `publishConfig.access` in `package.json` is
-  already set to `"public"`). Trusted Publishing is configured for this package and for this workflow
-  file name on npmjs.com.
+  `npm stage publish` on this tarball (scoped public package — `publishConfig.access` in `package.json`
+  is already set to `"public"`).
+- `github-release`, with the right to write to the repository: it checks that npm serves this very tarball,
+  then creates the tag and the release.
 
 The actions are pinned to a commit: a tag can be moved.
 
-The workflow refuses a tag that is not on `main` or does not match the `version` of `package.json`. That only
-catches mistakes, since the workflow file is the one of the tagged commit. So that nobody publishes alone, these have to be set
-outside of this repository's files:
-
-- on GitHub, a tag ruleset for `v*` (who may create, move and delete these tags), and required reviewers on the
-  `npm` environment, which the `publish` job runs in;
-- on npmjs.com, `npm` as the environment name of the package's trusted publisher: npm then refuses a workflow
-  that does not run in it.
-
-Bump `version` in `package.json` before tagging — npm will reject a publish that reuses an existing
-version. `dist/` and `runtimes/` are gitignored (built fresh by CI at publish time, never committed).
+`dist/` and `runtimes/` are gitignored (built fresh by CI at publish time, never committed).

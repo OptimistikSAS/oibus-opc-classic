@@ -1,0 +1,48 @@
+name: Release pull request
+
+# Keeps a pull request open with the next version (package.json and package-lock.json) and its CHANGELOG.md, both made from
+# the commits merged since the last release. Merging it starts the Publish workflow. See README.md.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to release, e.g. 1.1.0 or 1.1.0-beta.0. Leave empty to compute it from the commits.'
+        required: false
+        default: ''
+
+concurrency:
+  group: release-please
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  release-pull-request:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # to push the branch of the pull request
+      issues: write # to create its labels
+      pull-requests: write
+
+    steps:
+      - name: Check the version typed by hand
+        if: ${{ inputs.version }}
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::'$VERSION' is not a version such as 1.1.0 or 1.1.0-beta.0"
+            exit 1
+          fi
+
+      # Only the pull request: the Publish workflow creates the tag and the GitHub release, once the version is on npm
+      - uses: googleapis/release-please-action@551209b7dd10cb61b2fbcdce28aa097d1e689759 # v5.0.3
+        with:
+          release-type: node
+          skip-github-release: true
+          release-as: ${{ inputs.version }}
