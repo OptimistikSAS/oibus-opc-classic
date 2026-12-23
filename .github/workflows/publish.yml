@@ -1,9 +1,17 @@
 name: Publish
 
+# Started by the merge of the release pull request (release-please.yml), or by hand from main (Actions > Publish > Run
+# workflow): builds the version of package.json, stages it on npm, then creates its tag and its GitHub release when npm
+# serves it. See README.md.
 on:
   push:
-    tags:
-      - 'v*'
+    branches: [main]
+    paths: [CHANGELOG.md] # only changed by the release pull request
+  workflow_dispatch:
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -12,6 +20,8 @@ jobs:
   # Everything that runs code installed from npm: it cannot publish
   build:
     runs-on: windows-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -27,21 +37,29 @@ jobs:
         with:
           node-version-file: package.json
 
-      # Against mistakes only: whoever can push a tag can also change this file on the tagged commit. The tag rules of the
-      # repository and the approval of the "npm" environment are what protects the package (see "Release" in README.md).
-      - name: Check that the tag is on main and matches the version of package.json
+      - name: Check that the version can be released
+        id: version
         shell: bash
         run: |
-          git fetch --quiet --no-tags origin main
-          if ! git merge-base --is-ancestor HEAD FETCH_HEAD; then
-            echo "::error::$GITHUB_REF_NAME is not on main"
+          if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+            echo "::error::Releases are published from main, not from $GITHUB_REF"
             exit 1
           fi
-          version="$(node -p "require('./package.json').version")"
-          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
-            echo "::error::$GITHUB_REF_NAME does not match the version of package.json ($version)"
+          version=$(node -p "require('./package.json').version")
+          status=$(curl -sS -o /dev/null -w '%{http_code}' --retry 3 --max-time 30 "https://registry.npmjs.org/@oibus/opc-classic/$version")
+          if [[ "$status" == 200 ]]; then
+            echo "::error::Version $version is already on npm: merge the release pull request first"
+            exit 1
+          elif [[ "$status" != 404 ]]; then
+            echo "::error::npm answered $status when looking for version $version"
             exit 1
           fi
+          tag=$(git ls-remote --tags origin "refs/tags/v$version")
+          if [[ -n "$tag" ]]; then
+            echo "::error::The tag v$version already exists"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Install npm dependencies
         run: npm ci
@@ -71,11 +89,12 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # Publishes the tarball of the previous job, and nothing else: no checkout and no `npm ci`, so that no dependency ever
-  # runs next to the right to publish. npm Trusted Publishing is configured on npmjs.com for this workflow file name.
+  # Stages the tarball of the previous job, and nothing else: no checkout and no `npm ci`, so that no dependency ever runs
+  # next to the right to publish. npm Trusted Publishing is configured on npmjs.com for this workflow file name.
   publish:
     needs: build
     runs-on: ubuntu-latest
+    # Protected in the settings of the repository: a reviewer approves the job, and only main can use it
     environment: npm
     permissions:
       id-token: write # required for npm Trusted Publishing (OIDC) — no NPM_TOKEN secret needed
@@ -94,13 +113,93 @@ jobs:
           # for this package on npmjs.com.
           registry-url: 'https://registry.npmjs.org'
 
-      # Pre-release tags (v1.5.0-beta.0, v2.0.0-rc.1…) go to the "next" dist-tag so they never
+      # Pre-release versions (1.5.0-beta.0, 2.0.0-rc.1…) go to the "next" dist-tag so they never
       # become "latest"; users opt in with `npm install @oibus/opc-classic@next`.
-      - name: Publish to npm
+      # The version is only staged: it goes live once a maintainer approves it on npmjs.com with 2FA (npm >= 11.15).
+      - name: Stage the version on npm
+        shell: bash
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          if [[ "$VERSION" == *-* ]]; then
+            npm stage publish ./*.tgz --provenance --tag next
+          else
+            npm stage publish ./*.tgz --provenance
+          fi
+
+  # Creates the tag and the GitHub release of the version, only once npm serves the very package built above: a version
+  # rejected on npm, or blocked by its malware scan, gets neither. When this takes longer than this job waits, re-run it
+  # afterwards.
+  github-release:
+    needs: [build, publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    permissions:
+      contents: write # to create the tag and the release
+      issues: write # to label the release pull request
+      pull-requests: write
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package
+
+      # npm lists a version as soon as it is approved, but only serves its file, and lets it be installed, once it has
+      # scanned it: about 5 minutes, sometimes more than 15
+      - name: Wait for the approval of the version on npm, and for its scan
         shell: bash
         run: |
-          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
-            npm publish ./*.tgz --provenance --tag next
-          else
-            npm publish ./*.tgz --provenance
+          echo "::notice::Approve version $VERSION in the Staged Packages tab of npmjs.com"
+          published="$RUNNER_TEMP/published.tgz"
+          for ((attempt = 1; attempt <= 120; attempt++)); do
+            if curl -fsS --max-time 120 -o "$published" "https://registry.npmjs.org/@oibus/opc-classic/-/opc-classic-$VERSION.tgz" 2> /dev/null; then
+              if cmp ./*.tgz "$published"; then
+                echo "Version $VERSION can be installed from npm"
+                exit 0
+              fi
+              echo "::error::The package of version $VERSION on npm is not the one built by this workflow"
+              exit 1
+            fi
+            sleep 30
+          done
+          echo "::error::Version $VERSION cannot be installed from npm after one hour: check that it is approved there and not blocked by its scan, then re-run this job"
+          exit 1
+
+      # The package is attached before the release is published, as immutable releases need
+      - name: Create the tag and the GitHub release
+        shell: bash
+        run: |
+          if gh release view "v$VERSION" > /dev/null 2>&1; then
+            echo "The release v$VERSION already exists"
+            exit 0
           fi
+          options=()
+          if [[ "$VERSION" == *-* ]]; then
+            options+=(--prerelease)
+          fi
+          # The section of this version in CHANGELOG.md, or the merged pull requests when it has none
+          changelog=$(gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GH_REPO/contents/CHANGELOG.md?ref=$GITHUB_SHA" 2> /dev/null) || changelog=''
+          notes=$(awk -v version="$VERSION" '/^## / { found = $2 == version || index($2, "[" version "]") == 1; next } found' <<< "$changelog")
+          if [[ -z "${notes//[[:space:]]/}" ]]; then
+            notes=''
+            options+=(--generate-notes)
+          fi
+          printf 'On npm: https://www.npmjs.com/package/@oibus/opc-classic/v/%s\n%s\n' "$VERSION" "$notes" > notes.md
+          gh release create "v$VERSION" ./*.tgz --target "$GITHUB_SHA" --title "v$VERSION" --notes-file notes.md "${options[@]}"
+
+      # release-please opens no other release pull request while the merged one is still labeled as pending
+      - name: Mark the release pull request as released
+        shell: bash
+        run: |
+          number=$(gh pr list --state merged --label 'autorelease: pending' --json number,title \
+            --jq '[.[] | select(.title | endswith("release " + env.VERSION))][0].number // empty')
+          if [[ -z "$number" ]]; then
+            echo "No pending release pull request for version $VERSION"
+            exit 0
+          fi
+          gh api --silent -X POST "repos/$GH_REPO/issues/$number/labels" -f 'labels[]=autorelease: tagged'
+          gh api --silent -X DELETE "repos/$GH_REPO/issues/$number/labels/autorelease%3A%20pending"
