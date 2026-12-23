@@ -11,16 +11,19 @@ import { OpcBridge, OpcConnection, __resetSharedBridgeForTesting, extractFromPkg
 class FakeChildProcess extends EventEmitter {
   stdout = new PassThrough();
   stderr = new PassThrough();
-  stdin = { write: mock.fn((_chunk: string) => true) };
+  stdin = Object.assign(new EventEmitter(), { write: mock.fn((_chunk: string) => true) });
   kill = mock.fn(() => true);
 
   respond(response: unknown): void {
     this.stdout.write(`${JSON.stringify(response)}\n`);
   }
 
+  request(index: number): Record<string, unknown> {
+    return JSON.parse((this.stdin.write.mock.calls[index].arguments[0] as string).trim());
+  }
+
   lastRequest(): Record<string, unknown> {
-    const calls = this.stdin.write.mock.calls;
-    return JSON.parse((calls[calls.length - 1].arguments[0] as string).trim());
+    return this.request(this.stdin.write.mock.calls.length - 1);
   }
 }
 
@@ -190,6 +193,45 @@ describe('OpcBridge', () => {
       });
       assert.throws(() => extractFromPkgSnapshotIfNeeded(bundledPath, tmpDir), /EACCES/);
     });
+
+    it('removes the other files next to the helper, but not the copy another process is writing', () => {
+      setPkg(true);
+      const extracted = extractFromPkgSnapshotIfNeeded(bundledPath, tmpDir);
+      const folder = path.dirname(extracted);
+      const addFiles = () => {
+        fs.writeFileSync(path.join(folder, 'version.dll'), 'other');
+        fs.writeFileSync(`${extracted}.config`, 'other');
+        fs.mkdirSync(`${extracted}.local`);
+        fs.writeFileSync(path.join(`${extracted}.local`, 'version.dll'), 'other');
+        fs.writeFileSync(`${extracted}.123.tmp`, 'being written');
+      };
+      addFiles();
+      assert.strictEqual(extractFromPkgSnapshotIfNeeded(bundledPath, tmpDir), extracted);
+      assert.deepStrictEqual(fs.readdirSync(folder).sort(), ['OIBusOpcClassicWindows.exe', 'OIBusOpcClassicWindows.exe.123.tmp']);
+
+      addFiles();
+      fs.rmSync(extracted);
+      extractFromPkgSnapshotIfNeeded(bundledPath, tmpDir);
+      assert.deepStrictEqual(fs.readdirSync(folder).sort(), ['OIBusOpcClassicWindows.exe', 'OIBusOpcClassicWindows.exe.123.tmp']);
+    });
+
+    it('extracts to a folder of the Windows account by default, not to the temporary one', () => {
+      const originalLocalAppData = process.env.LOCALAPPDATA;
+      setPkg(true);
+      try {
+        process.env.LOCALAPPDATA = path.join(scratchDir, 'local');
+        assert.ok(extractFromPkgSnapshotIfNeeded(bundledPath).startsWith(path.join(scratchDir, 'local', 'oibus-opc-classic')));
+        delete process.env.LOCALAPPDATA;
+        mock.method(os, 'homedir', () => path.join(scratchDir, 'home'));
+        assert.ok(extractFromPkgSnapshotIfNeeded(bundledPath).startsWith(path.join(scratchDir, 'home', 'AppData', 'Local', 'oibus-opc-classic')));
+      } finally {
+        if (originalLocalAppData === undefined) {
+          delete process.env.LOCALAPPDATA;
+        } else {
+          process.env.LOCALAPPDATA = originalLocalAppData;
+        }
+      }
+    });
   });
 
   it('tags every outgoing command with a distinct requestId and resolves by matching it back', async () => {
@@ -234,6 +276,78 @@ describe('OpcBridge', () => {
     bridge.stop();
     await assert.rejects(pending, { message: 'OPC Classic helper process was stopped' });
     assert.strictEqual(lastChild.kill.mock.calls.length, 1);
+  });
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const createBridge = () => new OpcBridge('binary.exe', spawnMock as any);
+
+  it('spawns the helper with a hidden window', async () => {
+    const bridge = createBridge();
+    const pending = assert.rejects(bridge.send({ command: 'read', id: 'a' }));
+    assert.deepStrictEqual(spawnMock.mock.calls[0].arguments[2], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+    bridge.stop();
+    await pending;
+  });
+
+  it('tells what the helper wrote to stderr when it exits unexpectedly', async () => {
+    const bridge = createBridge();
+    const pending = bridge.send({ command: 'read', id: 'a' });
+    lastChild.stderr.write('Unhandled exception. System.OutOfMemoryException\n');
+    await new Promise(resolve => setImmediate(resolve));
+    lastChild.emit('exit', 1, null);
+    await assert.rejects(pending, {
+      message: 'OPC Classic helper exited unexpectedly (code 1, signal null): Unhandled exception. System.OutOfMemoryException'
+    });
+  });
+
+  it('ignores the late exit and error events of a stopped process', async () => {
+    const bridge = createBridge();
+    bridge.send({ command: 'read', id: 'a' }).catch(() => undefined);
+    const stoppedChild = lastChild;
+    bridge.stop();
+
+    const pending = bridge.send({ command: 'read', id: 'a' });
+    stoppedChild.emit('exit', null, 'SIGTERM');
+    stoppedChild.emit('error', new Error('kill EPERM'));
+    assert.strictEqual(bridge.isRunning, true);
+    lastChild.respond({ requestId: lastChild.lastRequest().requestId, values: [] });
+    await pending;
+  });
+
+  it('reads answers split over several chunks, and several answers in one chunk', async () => {
+    const bridge = createBridge();
+    const first = bridge.send({ command: 'x', id: 'a' });
+    const second = bridge.send({ command: 'x', id: 'b' });
+    const [answer1, answer2] = [0, 1].map(index => Buffer.from(`${JSON.stringify({ requestId: lastChild.request(index).requestId, error: 'é€' })}\r\n`));
+    const all = Buffer.concat([answer1, answer2]);
+    // Cut in the middle of the "é"
+    const cut = all.indexOf(0xc3) + 1;
+    lastChild.stdout.write(all.subarray(0, cut));
+    lastChild.stdout.write(all.subarray(cut));
+    assert.strictEqual((await first).error, 'é€');
+    assert.strictEqual((await second).error, 'é€');
+  });
+
+  it('fails the pending requests, instead of the application, when the helper can no longer be written to', async () => {
+    const bridge = createBridge();
+    const pending = bridge.send({ command: 'x', id: 'a' });
+    lastChild.stdin.emit('error', new Error('write EPIPE'));
+    assert.strictEqual(lastChild.kill.mock.calls.length, 1);
+    lastChild.emit('exit', 3, null);
+    await assert.rejects(pending, { message: 'OPC Classic helper exited unexpectedly (code 3, signal null)' });
+  });
+
+  it('fails the pending requests, and replaces the helper, when an answer is too long to be read', async () => {
+    const bridge = createBridge();
+    const pending = bridge.send({ command: 'x', id: 'a' });
+    const failure = assert.rejects(pending, { message: 'OPC Classic helper sent an answer that cannot be read: line longer than 500000000 bytes' });
+    const chunk = Buffer.alloc(100_000_000, 'a');
+    for (let i = 0; i < 6; i++) {
+      lastChild.stdout.write(chunk);
+    }
+    await failure;
+    assert.strictEqual(lastChild.kill.mock.calls.length, 1);
+    assert.strictEqual(bridge.isRunning, false);
   });
 });
 
@@ -398,5 +512,116 @@ describe('OpcConnection', () => {
 
     await assert.doesNotReject(connection.disconnect());
     assert.strictEqual(lastChild.kill.mock.calls.length, 1);
+  });
+
+  const connect = async (options?: { connectionTimeout?: number }) => {
+    const connectPromise = OpcConnection.connect('localhost', 'Matrikon.OPC.Simulation', 'hda', options);
+    lastChild.respond({ ...lastChild.lastRequest(), ok: true, serverInfo: fakeServerInfo });
+    return connectPromise;
+  };
+  const disconnect = async (connection: OpcConnection) => {
+    const disconnectPromise = connection.disconnect();
+    lastChild.respond({ ...lastChild.lastRequest(), ok: true });
+    await disconnectPromise;
+  };
+
+  describe('when a call does not return', () => {
+    beforeEach(() => {
+      mock.timers.enable({ apis: ['setTimeout'] });
+    });
+
+    afterEach(() => {
+      mock.timers.reset();
+    });
+
+    it('gives up its connection, and uses another process for the new ones', async () => {
+      const connection = await connect();
+      const other = await connect();
+      const firstChild = lastChild;
+      const id = firstChild.request(0).id;
+
+      const stuck = assert.rejects(connection.read('2026-01-01T00:00:00.000Z', '2026-01-02T00:00:00.000Z', ['Random.Int1'], { timeout: 30_000 }), { message: 'Read timed out: the OPC server did not answer within 30000 ms' });
+      mock.timers.tick(35_200 - 1);
+      assert.strictEqual(firstChild.stdin.write.mock.calls.length, 3, 'still waiting');
+      mock.timers.tick(1);
+      await stuck;
+      assert.deepStrictEqual(firstChild.lastRequest(), { command: 'disconnect', id }, 'closed should the call end after all');
+      await assert.rejects(connection.read('2026-01-01T00:00:00.000Z', '2026-01-02T00:00:00.000Z', ['Random.Int1'], { timeout: 30_000 }), { message: 'Not connected' });
+
+      // The other connection still works, on the same process
+      const answered = other.read('2026-01-01T00:00:00.000Z', '2026-01-02T00:00:00.000Z', ['Random.Int1'], { timeout: 30_000 });
+      firstChild.respond({ requestId: firstChild.lastRequest().requestId, values: [] });
+      await answered;
+
+      const replacement = await connect();
+      assert.strictEqual(spawnMock.mock.calls.length, 2);
+      const secondChild = lastChild;
+
+      // Not waited for: the helper would not answer
+      await connection.disconnect();
+      assert.strictEqual(firstChild.kill.mock.calls.length, 0, 'still used by the other connection');
+      const otherDisconnect = other.disconnect();
+      firstChild.respond({ requestId: firstChild.lastRequest().requestId, ok: true });
+      await otherDisconnect;
+      assert.strictEqual(firstChild.kill.mock.calls.length, 1, 'stopped with its last connection');
+      assert.strictEqual(secondChild.kill.mock.calls.length, 0);
+      await disconnect(replacement);
+      assert.strictEqual(secondChild.kill.mock.calls.length, 1);
+    });
+
+    it('counts the time of a call from the end of the previous one of its connection', async () => {
+      const connection = await connect();
+      const first = connection.read('2026-01-01T00:00:00.000Z', '2026-01-02T00:00:00.000Z', ['Random.Int1'], { timeout: 30_000 });
+      const second = connection.read('2026-01-01T00:00:00.000Z', '2026-01-02T00:00:00.000Z', ['Random.Int1'], { timeout: 30_000 });
+      mock.timers.tick(35_200 - 1);
+      lastChild.respond({ requestId: lastChild.request(1).requestId, values: [] });
+      await first;
+      mock.timers.tick(35_200 - 1);
+      lastChild.respond({ requestId: lastChild.request(2).requestId, values: [] });
+      await second;
+    });
+
+    it('starts the time of a read again each time the helper tells it goes on', async () => {
+      const connection = await connect();
+      const read = connection.read('2026-01-01T00:00:00.000Z', '2026-01-02T00:00:00.000Z', ['Random.Int1'], { timeout: 30_000 });
+      const { requestId } = lastChild.lastRequest();
+      assert.strictEqual(lastChild.lastRequest().timeout, undefined, 'applied by the driver, not by the helper');
+      for (let page = 0; page < 5; page++) {
+        mock.timers.tick(35_200 - 1);
+        lastChild.respond({ requestId, progress: true });
+        await new Promise(resolve => setImmediate(resolve));
+      }
+      lastChild.respond({ requestId, values: [] });
+      assert.deepStrictEqual(await read, []);
+    });
+
+    it('applies the timeouts of connect() and browse()', async () => {
+      const connecting = assert.rejects(OpcConnection.connect('localhost', 'Matrikon.OPC.Simulation', 'da', { connectionTimeout: 1000 }), {
+        message: 'Connection timed out: the OPC server did not answer within 1000 ms'
+      });
+      mock.timers.tick(6000);
+      await connecting;
+      assert.strictEqual(lastChild.kill.mock.calls.length, 1);
+
+      const connection = await connect();
+      const browsing = assert.rejects(connection.browse('', true, { timeout: 1000 }), {
+        message: 'Browse timed out: the OPC server did not answer within 1000 ms'
+      });
+      mock.timers.tick(6000);
+      await browsing;
+    });
+
+    it('does not wait for it more than 10 s to disconnect', async () => {
+      const connection = await connect();
+      const other = await connect();
+      const running = assert.rejects(connection.read('2026-01-01T00:00:00.000Z', '2026-01-02T00:00:00.000Z', ['Random.Int1'], { timeout: 30_000 }), { message: /^Connection closed before / });
+      const disconnected = connection.disconnect();
+      mock.timers.tick(10_000);
+      await disconnected;
+      await running;
+      assert.strictEqual(lastChild.kill.mock.calls.length, 0, 'still used by the other connection');
+      await disconnect(other);
+      assert.strictEqual(lastChild.kill.mock.calls.length, 1);
+    });
   });
 });

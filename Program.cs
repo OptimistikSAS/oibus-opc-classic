@@ -1,7 +1,10 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json.Nodes;
+using OIBusOpcClassicWindows;
 using Opc;
 using DAServer = Opc.Da.Server;
 using HDAServer = Opc.Hda.Server;
@@ -15,6 +18,20 @@ using HDAServer = Opc.Hda.Server;
 // connection race and execute out of order; commands on the same connection id must instead run in
 // the order they arrived, while commands on different ids are free to run fully concurrently. Every
 // request/response carries a `requestId` for out-of-order correlation.
+
+// The longest response sent, in characters: a JavaScript string cannot hold much more (about 512 million), and the caller
+// needs several times that memory to parse it
+const int MaxResponseLength = 256_000_000;
+// How long the commands still running may take to end once stdin is closed
+const int DrainTimeoutMs = 30_000;
+
+ComSecurity.Initialize();
+
+// A command blocks its thread for as long as the server takes to answer. Past its minimum, the thread pool only adds about
+// one thread per second: with one thread per CPU (the default), a few slow servers would hold back all the others.
+ThreadPool.GetMinThreads(out var minWorkerThreads, out var minCompletionPortThreads);
+ThreadPool.SetMinThreads(Math.Max(minWorkerThreads, 64), minCompletionPortThreads);
+
 var servers = new ConcurrentDictionary<string, Opc.Server>();
 var lastOperationByConnection = new ConcurrentDictionary<string, Task>();
 var stdoutLock = new object();
@@ -36,8 +53,14 @@ while ((line = stdin.ReadLine()) != null)
 }
 
 // Drain everything currently chained per connection before actually exiting — a short-lived piped
-// run could otherwise hit stdin EOF and return before its own dispatched work executed.
-await Task.WhenAll(lastOperationByConnection.Values.ToArray());
+// run could otherwise hit stdin EOF and return before its own dispatched work executed. A server may
+// never answer, though: past the time limit the process kills itself, or it would outlive the
+// application that started it.
+var drain = Task.WhenAll(lastOperationByConnection.Values.ToArray());
+if (await Task.WhenAny(drain, Task.Delay(DrainTimeoutMs)) != drain)
+{
+    Process.GetCurrentProcess().Kill();
+}
 return 0;
 
 void ScheduleLine(string rawLine)
@@ -53,14 +76,18 @@ void ScheduleLine(string rawLine)
     }
     catch (Exception ex)
     {
-        WriteResponse(Failure(ex.ToString()), null);
+        WriteResponse(Failure(Describe(ex)), null);
         return;
     }
 
-    lastOperationByConnection.AddOrUpdate(
-        id,
-        _ => Task.Run(() => ProcessRequest(request, requestId)),
-        (_, previous) => previous.ContinueWith(_ => ProcessRequest(request, requestId), TaskScheduler.Default)
+    // Only the thread reading stdin adds operations
+    var previous = lastOperationByConnection.TryGetValue(id, out var last) ? last : Task.CompletedTask;
+    var operation = previous.ContinueWith(_ => ProcessRequest(request, requestId), TaskScheduler.Default);
+    lastOperationByConnection[id] = operation;
+    // Forgotten once done, unless another command follows it: connection ids are never reused
+    operation.ContinueWith(
+        done => lastOperationByConnection.TryRemove(new KeyValuePair<string, Task>(id, done)),
+        TaskScheduler.Default
     );
 }
 
@@ -74,43 +101,69 @@ void ProcessRequest(JsonObject request, string? requestId)
         response = command switch
         {
             "connect" => HandleConnect(id, request),
-            "read" => HandleRead(id, request),
-            "browse" => HandleBrowse(id, request),
+            "read" => HandleRead(id, request, ProgressOf(requestId)),
+            "browse" => HandleBrowse(id, request, ProgressOf(requestId)),
             "disconnect" => HandleDisconnect(id),
             _ => Failure($"Unknown command '{command}'")
         };
     }
     catch (Exception ex)
     {
-        response = Failure(ex.ToString());
+        response = Failure(Describe(ex));
     }
     WriteResponse(response, requestId);
 }
 
 void WriteResponse(JsonObject response, string? requestId)
 {
-    if (requestId != null)
+    string json;
+    try
     {
-        response["requestId"] = requestId;
+        json = Serialize(response, requestId);
+        if (json.Length > MaxResponseLength)
+        {
+            json = Serialize(Failure(Describe(ResultTooLarge())), requestId);
+        }
+    }
+    catch (Exception ex)
+    {
+        // Always answered: the caller would otherwise wait for this response forever
+        json = Serialize(Failure(Describe(ex)), requestId);
     }
     lock (stdoutLock)
     {
-        stdout.WriteLine(response.ToJsonString());
+        stdout.WriteLine(json);
         stdout.Flush();
     }
 }
 
+// Tells the caller, at most once per second, that a command made of several calls to the server is still getting answers:
+// it gives up on a server that stopped answering, not on a long command.
+Action ProgressOf(string? requestId)
+{
+    var lastReport = Stopwatch.GetTimestamp();
+    return () =>
+    {
+        if (requestId == null || Stopwatch.GetElapsedTime(lastReport) < TimeSpan.FromSeconds(1))
+        {
+            return;
+        }
+        lastReport = Stopwatch.GetTimestamp();
+        WriteResponse(new JsonObject { ["progress"] = true }, requestId);
+    };
+}
+
 // Idempotent (skips Connect() if already connected), lazily creates the server object on first call
-// per id, and on any connect failure disposes the server and evicts it from the dictionary so the
-// next attempt starts from a fresh DCOM activation instead of retrying a dead COM object.
+// per id, and on any connect failure (the server not giving its status included) disposes the server
+// and evicts it from the dictionary so the next attempt starts from a fresh DCOM activation instead of
+// retrying a dead COM object.
 JsonObject HandleConnect(string id, JsonObject request)
 {
     var host = request["host"]!.GetValue<string>();
     var serverName = request["serverName"]!.GetValue<string>();
     var mode = request["mode"]!.GetValue<string>();
 
-    var isNew = !servers.TryGetValue(id, out var server);
-    if (isNew)
+    if (!servers.TryGetValue(id, out var server))
     {
         server = mode == "da"
             ? new DAServer(new OpcCom.Factory(), new URL($"opcda://{host}/{serverName}"))
@@ -119,26 +172,20 @@ JsonObject HandleConnect(string id, JsonObject request)
 
     try
     {
-        if (!server!.IsConnected)
+        if (!server.IsConnected)
         {
             server.Connect();
         }
-        if (isNew)
-        {
-            servers[id] = server;
-        }
+        var serverInfo = GetServerInfo(server);
+        servers[id] = server;
+        return new JsonObject { ["ok"] = true, ["serverInfo"] = serverInfo };
     }
     catch (Exception)
     {
-        server!.Dispose();
-        if (!isNew)
-        {
-            servers.TryRemove(id, out _);
-        }
+        servers.TryRemove(id, out _);
+        server.Dispose();
         throw;
     }
-
-    return new JsonObject { ["ok"] = true, ["serverInfo"] = GetServerInfo(server!) };
 }
 
 // {vendorInfo, productVersion, serverState} off the server's own GetStatus() call. Opc.Da.ServerStatus
@@ -158,7 +205,7 @@ JsonObject GetServerInfo(Opc.Server server)
     }
 }
 
-JsonObject HandleRead(string id, JsonObject request)
+JsonObject HandleRead(string id, JsonObject request, Action reportProgress)
 {
     if (!servers.TryGetValue(id, out var server))
     {
@@ -180,7 +227,7 @@ JsonObject HandleRead(string id, JsonObject request)
         var resampling = request["resampling"]?.GetValue<string>() ?? "none";
         var maxReadValues = request["maxReadValues"]?.GetValue<int>() ?? 3600;
         var intervalReadDelay = request["intervalReadDelay"]?.GetValue<int>() ?? 200;
-        ReadHdaValues((HDAServer)server, startTime, endTime, aggregate, resampling, maxReadValues, intervalReadDelay, nodeIds, values);
+        ReadHdaValues((HDAServer)server, startTime, endTime, aggregate, resampling, maxReadValues, intervalReadDelay, nodeIds, values, reportProgress);
     }
 
     return new JsonObject { ["values"] = values };
@@ -211,10 +258,17 @@ void ReadDaValues(DAServer server, string[] nodeIds, JsonArray values)
 }
 
 // Manual pagination: HDA queries over a wide time range can return more values than fit in one
-// response (`ResultID.Hda.S_MOREDATA`), so this loops — resuming from the minimum "max time seen so
-// far" across items that still have more data, releasing items that are fully drained, and sleeping
-// `intervalReadDelay` ms between pages (a deliberate pacing choice, not a bug) — until nothing has
-// more data.
+// response (`ResultID.Hda.S_MOREDATA`), so this loops until no item has more data, sleeping
+// `intervalReadDelay` ms between pages (a deliberate pacing choice, not a bug).
+//
+// All the items of a call share its start time, but the page of a fast-changing item covers less time
+// than the one of a slow one. Each page starts from the item that is the furthest behind, and leaves
+// out the items so far ahead that this page should not reach them: they would only read again what they
+// already have. The values an item reads twice are skipped.
+//
+// Times are compared in UTC: the OPC library gives local ones, which go back one hour when daylight
+// saving time ends. An item whose server announces more data, but gives none after the last value read,
+// is not read further: asking again would return the same page forever.
 void ReadHdaValues(
     HDAServer server,
     string startTime,
@@ -224,83 +278,95 @@ void ReadHdaValues(
     int maxReadValues,
     int intervalReadDelay,
     string[] nodeIds,
-    JsonArray values
+    JsonArray values,
+    Action reportProgress
 )
 {
-    var intervalStartTime = DateTime.Parse(startTime);
-    var intervalEndTime = DateTime.Parse(endTime);
-    var itemsCreated = server.CreateItems(nodeIds.Select(nodeId => new ItemIdentifier(nodeId)).ToArray());
+    var intervalStartTime = ParseInstant(startTime);
+    var intervalEndTime = new Opc.Hda.Time(ParseInstant(endTime));
     var aggregateId = GetAggregateId(aggregate);
     var isRaw = aggregate == "raw";
-    var itemsToRead = itemsCreated
-        .Select(item => isRaw ? new Opc.Hda.Item(item) : new Opc.Hda.Item(item) { AggregateID = aggregateId })
+    // An item asked twice is read once: its values are the same
+    var remaining = server.CreateItems(nodeIds.Distinct().Select(nodeId => new ItemIdentifier(nodeId)).ToArray())
+        .Select(item => new HdaItemReading(isRaw ? new Opc.Hda.Item(item) : new Opc.Hda.Item(item) { AggregateID = aggregateId }, intervalStartTime))
         .ToList();
 
-    bool hasMoreData;
-    do
+    try
     {
-        var nextStartTime = DateTime.Parse(endTime); // tracks the minimum "still has more" time across items
-        var readResults = isRaw
-            ? server.ReadRaw(new Opc.Hda.Time(intervalStartTime), new Opc.Hda.Time(intervalEndTime), maxReadValues, false, itemsToRead.ToArray())
-            : server.ReadProcessed(new Opc.Hda.Time(intervalStartTime), new Opc.Hda.Time(intervalEndTime), GetResampleInterval(resampling), itemsToRead.ToArray());
-
-        hasMoreData = false;
-        var itemsToRelease = new List<Opc.Hda.Item>();
-        foreach (var resultCollection in readResults)
+        long length = 0;
+        var pageDuration = TimeSpan.Zero;
+        while (remaining.Count > 0)
         {
-            var currentItemMaxTime = intervalStartTime;
-            foreach (Opc.Hda.ItemValue itemValue in resultCollection)
+            var pageStartTime = remaining.Min(item => item.Position);
+            var page = remaining.Where(item => item.Position == pageStartTime || item.Position < pageStartTime + pageDuration).ToArray();
+            var items = page.Select(item => item.Item).ToArray();
+            var results = isRaw
+                ? server.ReadRaw(new Opc.Hda.Time(pageStartTime), intervalEndTime, maxReadValues, false, items)
+                : server.ReadProcessed(new Opc.Hda.Time(pageStartTime), intervalEndTime, GetResampleInterval(resampling), items);
+            reportProgress();
+
+            var drained = new List<HdaItemReading>();
+            // The results are in the order of the items
+            for (var index = 0; index < page.Length; index++)
             {
-                if (itemValue.Timestamp > currentItemMaxTime)
+                var item = page[index];
+                var hasNewValue = false;
+                foreach (var itemValue in item.TakeNewValues(results[index]))
                 {
-                    currentItemMaxTime = itemValue.Timestamp; // advance even for a null value, to keep the loop moving
+                    hasNewValue = true;
+                    if (itemValue.Value == null)
+                    {
+                        continue;
+                    }
+                    var value = string.Format(CultureInfo.InvariantCulture, "{0}", itemValue.Value);
+                    values.Add(new JsonObject
+                    {
+                        ["nodeId"] = item.Item.ItemName,
+                        ["timestamp"] = FormatInstant(itemValue.Timestamp),
+                        ["value"] = value,
+                        ["quality"] = $"0x{(int)itemValue.Quality.QualityBits + (int)itemValue.HistorianQuality:X}"
+                    });
+                    length += MinimumLength(item.Item.ItemName, value);
                 }
-                if (itemValue.Value == null)
+                var hasMoreData = results[index].ResultID == Opc.ResultID.Hda.S_MOREDATA;
+                // An item ahead of the page may have only read again what it has: it is asked again from its own position
+                if (!hasMoreData || (!hasNewValue && item.PositionBeforePage == pageStartTime))
                 {
-                    continue;
+                    drained.Add(item);
                 }
-                values.Add(new JsonObject
-                {
-                    ["nodeId"] = resultCollection.ItemName,
-                    ["timestamp"] = FormatInstant(itemValue.Timestamp),
-                    ["value"] = string.Format(CultureInfo.InvariantCulture, "{0}", itemValue.Value),
-                    ["quality"] = $"0x{(int)itemValue.Quality.QualityBits + (int)itemValue.HistorianQuality:X}"
-                });
+            }
+            if (length > MaxResponseLength)
+            {
+                throw ResultTooLarge();
             }
 
-            if (resultCollection.ResultID == Opc.ResultID.Hda.S_MOREDATA)
+            remaining.RemoveAll(drained.Contains);
+            if (drained.Count > 0)
             {
-                hasMoreData = true;
-                if (nextStartTime > currentItemMaxTime)
-                {
-                    nextStartTime = currentItemMaxTime;
-                }
+                server.ReleaseItems(drained.Select(item => item.Item).ToArray());
             }
-            else
+            if (remaining.Count > 0)
             {
-                var drained = itemsToRead.Find(item => item.ItemName == resultCollection.ItemName);
-                if (drained != null)
-                {
-                    itemsToRelease.Add(drained);
-                }
-                itemsToRead.RemoveAll(item => item.ItemName == resultCollection.ItemName);
+                pageDuration = remaining.Min(item => item.Position) - pageStartTime;
+                Thread.Sleep(intervalReadDelay);
             }
         }
-
-        if (itemsToRelease.Count > 0)
+    }
+    catch (Exception)
+    {
+        try
         {
-            server.ReleaseItems(itemsToRelease.ToArray());
+            server.ReleaseItems(remaining.Select(item => item.Item).ToArray());
         }
-
-        if (hasMoreData)
+        catch (Exception)
         {
-            intervalStartTime = nextStartTime;
-            Thread.Sleep(intervalReadDelay);
+            // Best effort: the connection may be lost
         }
-    } while (hasMoreData);
+        throw;
+    }
 }
 
-JsonObject HandleBrowse(string id, JsonObject request)
+JsonObject HandleBrowse(string id, JsonObject request, Action reportProgress)
 {
     if (!servers.TryGetValue(id, out var server))
     {
@@ -311,23 +377,31 @@ JsonObject HandleBrowse(string id, JsonObject request)
     var recursive = request["recursive"]?.GetValue<bool>() ?? false;
 
     var nodes = server is DAServer daServer
-        ? BrowseDaNodes(daServer, nodeId, recursive)
-        : BrowseHdaNodes((HDAServer)server, nodeId, recursive);
+        ? BrowseDaNodes(daServer, nodeId, recursive, reportProgress)
+        : BrowseHdaNodes((HDAServer)server, nodeId, recursive, reportProgress);
 
     return new JsonObject { ["nodes"] = nodes };
 }
 
-JsonArray BrowseDaNodes(DAServer server, string nodeId, bool recursive)
+JsonArray BrowseDaNodes(DAServer server, string nodeId, bool recursive, Action reportProgress)
 {
-    var browseElements = BrowseDaLevel(server, nodeId);
-    return ToNodeArray(browseElements, e => e.Name, e => e.ItemName, e => e.IsItem, e => e.HasChildren, child => BrowseDaNodes(server, child, recursive), recursive);
+    var browseElements = BrowseDaLevel(server, nodeId, reportProgress);
+    return ToNodeArray(
+        browseElements,
+        e => e.Name,
+        e => e.ItemName,
+        e => e.IsItem,
+        e => e.HasChildren,
+        child => BrowseDaNodes(server, child, recursive, reportProgress),
+        recursive
+    );
 }
 
 // The elements of one DA branch, every page of them: a DA 3.0 server may split a branch in several pages even when no
 // maximum is asked, the next ones fetched with BrowseNext until it returns no position. A page may be empty (a server
 // bounding the time of each call). A server telling there is more without a continuation point starts over at
 // BrowseNext: a page of elements all seen already ends the browse, and so do too many empty pages in a row.
-Opc.Da.BrowseElement[] BrowseDaLevel(DAServer server, string nodeId)
+Opc.Da.BrowseElement[] BrowseDaLevel(DAServer server, string nodeId, Action reportProgress)
 {
     const int maxEmptyPages = 100;
     var elements = new List<Opc.Da.BrowseElement>();
@@ -338,6 +412,7 @@ Opc.Da.BrowseElement[] BrowseDaLevel(DAServer server, string nodeId)
     {
         while (true)
         {
+            reportProgress();
             var added = 0;
             foreach (var element in page ?? [])
             {
@@ -362,19 +437,20 @@ Opc.Da.BrowseElement[] BrowseDaLevel(DAServer server, string nodeId)
     }
 }
 
-JsonArray BrowseHdaNodes(HDAServer server, string nodeId, bool recursive)
+JsonArray BrowseHdaNodes(HDAServer server, string nodeId, bool recursive, Action reportProgress)
 {
     var browser = server.CreateBrowser(Array.Empty<Opc.Hda.BrowseFilter>(), out _);
     try
     {
         var browseElements = browser.Browse(new ItemIdentifier(nodeId));
+        reportProgress();
         return ToNodeArray(
             browseElements,
             e => e.Name,
             e => e.ItemName,
             e => e.IsItem,
             e => e.HasChildren,
-            child => BrowseHdaNodes(server, child, recursive),
+            child => BrowseHdaNodes(server, child, recursive, reportProgress),
             recursive
         );
     }
@@ -432,7 +508,7 @@ JsonObject HandleDisconnect(string id)
     {
         return new JsonObject { ["ok"] = true }; // already disconnected — treated as success, not an error
     }
-    server.Disconnect();
+    // Disconnects from the server too, and does not fail when the connection is already lost
     server.Dispose();
     return new JsonObject { ["ok"] = true };
 }
@@ -486,4 +562,93 @@ decimal GetResampleInterval(string resampling) => resampling switch
 
 static string FormatInstant(DateTime timestamp) => timestamp.ToUniversalTime().ToString("yyyy'-'MM'-'dd'T'HH':'mm':'ss'.'fff'Z'", CultureInfo.InvariantCulture);
 
+// An instant without offset is a local time
+static DateTime ParseInstant(string instant) => DateTimeOffset.Parse(instant, CultureInfo.InvariantCulture).UtcDateTime;
+
+static string Serialize(JsonObject response, string? requestId)
+{
+    if (requestId != null)
+    {
+        response["requestId"] = requestId;
+    }
+    return response.ToJsonString();
+}
+
+// The least a value takes in a response: its id and its text, and about 70 characters for the rest
+static int MinimumLength(string nodeId, string value) => nodeId.Length + value.Length + 70;
+
+static HelperException ResultTooLarge() => new($"The result is larger than {MaxResponseLength / 1_000_000} MB: read less data at once");
+
+// The messages of an exception and of the ones that caused it, on one line and without stack trace. The errors of OPC, COM
+// and the helper itself carry a meaningful message; anything else is prefixed with its type.
+static string Describe(Exception exception)
+{
+    var messages = new List<string>();
+    for (var current = exception; current != null; current = current.InnerException)
+    {
+        var message = string.Join(": ", current.Message.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
+        if (current is COMException)
+        {
+            message = $"0x{current.HResult:X8} {message}";
+        }
+        else if (current is not (ResultIDException or HelperException))
+        {
+            message = $"{current.GetType().Name}: {message}";
+        }
+        if (!messages.Contains(message))
+        {
+            messages.Add(message);
+        }
+    }
+    return string.Join(" - ", messages);
+}
+
 static JsonObject Failure(string error) => new() { ["error"] = error };
+
+// An error of the helper itself
+sealed class HelperException(string message) : Exception(message);
+
+// How far an item is read by ReadHdaValues
+sealed class HdaItemReading(Opc.Hda.Item item, DateTime startTime)
+{
+    // The time of the last value read, in UTC, and how many of the values read have this time: a page can end in the middle of
+    // them. Null before the first value.
+    private DateTime? lastTime;
+    private int countAtLastTime;
+
+    public Opc.Hda.Item Item { get; } = item;
+
+    // Where to read the item from, in UTC
+    public DateTime Position => lastTime > startTime ? lastTime.Value : startTime;
+
+    // Its position when its last page was read
+    public DateTime PositionBeforePage { get; private set; }
+
+    // The values of a page this item has not read yet, and moves its position past them
+    public List<Opc.Hda.ItemValue> TakeNewValues(Opc.Hda.ItemValueCollection page)
+    {
+        PositionBeforePage = Position;
+        var newValues = new List<Opc.Hda.ItemValue>();
+        var previousTime = lastTime;
+        var alreadyRead = countAtLastTime;
+        foreach (Opc.Hda.ItemValue value in page)
+        {
+            var time = value.Timestamp.ToUniversalTime();
+            if (time < previousTime || (time == previousTime && alreadyRead-- > 0))
+            {
+                continue;
+            }
+            newValues.Add(value);
+            if (lastTime == null || time > lastTime)
+            {
+                lastTime = time;
+                countAtLastTime = 0;
+            }
+            if (time == lastTime)
+            {
+                countAtLastTime++;
+            }
+        }
+        return newValues;
+    }
+}
