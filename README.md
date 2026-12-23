@@ -47,10 +47,37 @@ this package is a client/driver, not a server.
 ```ts
 import { OpcConnection } from '@oibus/opc-classic';
 
-const connection = await OpcConnection.connect('localhost', 'Matrikon.OPC.Simulation', 'da');
-const values = await connection.read('2024-01-01T00:00:00Z', '2024-01-02T00:00:00Z', ['Random.Int1']);
+const connection = await OpcConnection.connect('localhost', 'Matrikon.OPC.Simulation', 'da', { connectionTimeout: 120_000 });
+const values = await connection.read('2024-01-01T00:00:00Z', '2024-01-02T00:00:00Z', ['Random.Int1'], { timeout: 60_000 });
 await connection.disconnect();
 ```
+
+## Timeouts
+
+- `connectionTimeout` (ms) of `connect()`: DCOM can take more than one minute to give up on a machine
+  that does not answer.
+- `timeout` (ms) of `read()` and `browse()`: how long the server may take to answer **one** call, not the
+  whole request. An HDA read of a long period makes one call per page, and a recursive browse at least one
+  per branch: each answer starts the time again, so a long request goes on as long as the server answers.
+
+Not set (or 0): no timeout. The driver adds 5 s for the helper itself (and `intervalReadDelay`, its pause
+between two pages). `disconnect()` gives what the connection is still running 10 s to end.
+
+A call that does not return cannot be interrupted: only the end of the process running it ends it. So
+when a server does not answer in time, the driver gives up the connection (its next requests are
+rejected with `"Not connected"`) and **retires** the helper process: the other connections it holds keep
+working, new connections get a new process, and the old one is stopped with its last connection.
+
+## DCOM security
+
+A process that sets no security of its own gets the defaults of the machine (`dcomcnfg`): usually, the
+account is only authenticated when connecting. The helper raises the authentication level to **packet
+integrity** (each call is signed), or keeps the one of the machine when it is higher. It is the level Windows requires to activate a remote DCOM server since
+its March 2023 updates (KB5004442). The impersonation level stays the one of the machine.
+
+A server that cannot authenticate the account running the helper (a machine that does not know this
+account, reached anonymously) refuses signed calls. Set the `OIBUS_OPC_CLASSIC_DCOM_SECURITY` environment
+variable to `machine` to keep the defaults of the machine.
 
 ## Framework: net11.0-windows
 
@@ -95,8 +122,9 @@ stdio JSON protocol: each connection is tracked by a UUID `id`, and every reques
 `requestId` so responses (which can legitimately arrive out of order across connections) get matched
 back to the right caller. Commands on the same connection id are kept in strict arrival order via a
 per-connection task chain on the .NET side, while commands on different connection ids run fully
-concurrently. The process is drained (all in-flight work awaited) before it actually exits, so a
-short-lived piped run can't lose a response to a race with stdin closing.
+concurrently. The process is drained (all in-flight work awaited, for 30 s at most) before it actually
+exits, so a short-lived piped run can't lose a response to a race with stdin closing. If it exits
+unexpectedly, every pending request is rejected with its exit code and the end of what it wrote to stderr.
 
 Each connection gets its own real `Opc.Server` object on the .NET side — a
 `ConcurrentDictionary<string, Opc.Server>` keyed by connection id — since different connections can
@@ -104,8 +132,8 @@ genuinely target different hosts, servers, or DA/HDA modes; there's no single ob
 every connection.
 
 **Connect is idempotent and self-healing on failure**: it skips `Connect()` if already connected,
-lazily creates the server object on first call per id, and on any connect failure disposes the
-server and evicts it from the dictionary so the next attempt starts from a fresh DCOM activation
+lazily creates the server object on first call per id, and on any connect failure (a server that does
+not give its status included) disposes the server and evicts it from the dictionary so the next attempt starts from a fresh DCOM activation
 instead of retrying a dead COM object.
 
 **No auto-connect on read/browse** — `read`/`browse` return `"Not connected"` if the id isn't in the
@@ -128,8 +156,9 @@ helper straight from its snapshot path fails with `ENOENT`, even though `fs.read
 exact path succeeds. So when `process.pkg` is set (pkg's own marker for "running inside a bundle"),
 `resolveOpcBinaryPath()` copies the embedded binary out to
 `<extract dir>/oibus-opc-classic/<content hash>/OIBusOpcClassicWindows.exe` first and returns that path
-instead. The extract dir is the folder named by the `OIBUS_OPC_CLASSIC_EXTRACT_DIR` environment variable,
-or else the temporary folder of the operating system.
+instead. The extract dir is the folder named by the `OIBUS_OPC_CLASSIC_EXTRACT_DIR` environment
+variable, or else the local application data folder of the Windows account running the process
+(`%LOCALAPPDATA%`), which other users cannot write to.
 
 The folder is named after the helper's content: several applications on the same machine (two
 separate Windows services, both using this package) share one extracted copy per helper version, an
@@ -137,11 +166,11 @@ already extracted copy is reused (Windows forbids replacing an executable while 
 version goes to its own folder. A copy is written under a per-process temporary name and renamed into
 place (atomic on the same volume), so that no process ever spawns a partially written file.
 
-An extracted copy is only spawned once its SHA-256 matches the embedded helper. A copy altered in the
-extract dir, which may be writable by other users (the temporary folder is), is replaced; when it
-cannot be replaced because another process runs it, the connection fails instead of running it. Point
-`OIBUS_OPC_CLASSIC_EXTRACT_DIR` to a folder only the service account can write to (for OIBus, a folder
-of its data folder, for instance) to keep other users from planting a file there at all.
+An extracted copy is only spawned once its SHA-256 matches the embedded helper. An altered copy is
+replaced; when it cannot be replaced because another process runs it, the connection fails instead of
+running it. Any other file found next to the helper is removed first, so that it
+runs from a folder holding nothing else. When `OIBUS_OPC_CLASSIC_EXTRACT_DIR` is set, point it to a folder only the
+service account can write to (for OIBus, a folder of its data folder, for instance).
 
 The consuming application still needs to tell `pkg` to actually embed the helper in the first
 place — it won't be picked up automatically. Add the `runtimes/win-x64` folder to the consuming
@@ -163,10 +192,12 @@ server object already carries that information.
 - **DA read**: one synchronous `server.Read(items)` call — current/live values only, no paging (DA
   never returns a backlog).
 - **HDA read**: includes a manual pagination loop — `server.ReadRaw`/`ReadProcessed` can report
-  `ResultID.Hda.S_MOREDATA`, so the helper resumes from the minimum "max time seen so far" across
-  items that still have more data, releases items that are fully drained, and sleeps
-  `intervalReadDelay` ms between pages (a deliberate pacing choice, not a bug) — until nothing has
-  more data. `aggregate`/`resampling` map to a 25-value aggregate ID / 7-value
+  `ResultID.Hda.S_MOREDATA`, so the helper reads the next page from the last value of the item that is
+  the furthest behind, leaves out of it the items already far ahead, skips the values an item has already
+  given, releases items that are fully drained, and sleeps `intervalReadDelay` ms between pages (a
+  deliberate pacing choice, not a bug) — until nothing has more data. Each value is returned once, and an
+  item asked twice is read once. An item whose server announces more data but gives nothing new is not
+  read further. `aggregate`/`resampling` map to a 25-value aggregate ID / 7-value
   resample-interval-in-seconds table, with a `default: 0` fallback for anything unrecognized, so an
   invalid or missing value degrades to "raw"/"no resampling" rather than throwing.
 
@@ -183,6 +214,8 @@ correlated by `requestId`. `ok` only ever
 appears on `connect`/`disconnect`; `read`/`browse` carry no `ok` at all — `error`'s presence is the
 only failure signal, `values`/`nodes`' presence the only success signal (one bulk call either
 succeeds outright or fails outright, so there's nothing partial to report through a separate field).
+While a `read` or a `browse` goes on, `"progress": true` is sent at most once per second: it is not the
+response yet. A result larger than 256 MB is refused with an error.
 
 ```jsonc
 {"requestId":"1","command":"connect","id":"<connection-uuid>","host":"localhost","serverName":"Matrikon.OPC.Simulation","mode":"da"}
@@ -197,6 +230,7 @@ Responses:
 ```jsonc
 {"requestId":"1","ok":true,"serverInfo":{"vendorInfo":"Matrikon Inc ...","productVersion":"1.9.8629","serverState":"running"}}
 {"requestId":"2","values":[{"nodeId":"Random.Int1","timestamp":"2024-01-01T00:00:00.000Z","value":"73","quality":"0xC0"}]}
+{"requestId":"3","progress":true}
 {"requestId":"4","nodes":[{"name":"Random","nodeId":"Random","isItem":false,"hasChildren":true,"nodes":[]}]}
 {"requestId":"5","ok":true}
 ```
@@ -251,14 +285,20 @@ JSON commands at the built exe (see [Protocol](#protocol) above).
 ## Release
 
 Releases are cut by pushing a `v*` tag (e.g. `v0.1.1`) — see `.github/workflows/publish.yml`. That
-workflow, on a Windows runner:
+workflow has two jobs, so that nothing installed from npm ever runs with the right to publish:
 
-1. `npm run build:runtimes` — runs `build:win-x64` (a plain `dotnet publish -r win-x64
-   --self-contained -p:PublishSingleFile=true -o runtimes/win-x64`), so the same command can be run
-   locally to reproduce exactly what CI ships.
-2. `npm run build` (the TypeScript side).
-3. `npm publish` (scoped public package — `publishConfig.access` in `package.json` is already set
-   to `"public"`, so no `--access` flag is needed at publish time).
+- `build`, on a Windows runner, with read access only:
+  1. `npm run build:runtimes` — runs `build:win-x64` (a plain `dotnet publish -r win-x64
+     --self-contained -p:PublishSingleFile=true -o runtimes/win-x64`), so the same command can be run
+     locally to reproduce exactly what CI ships.
+  2. `npm run build` (the TypeScript side), then the unit tests.
+  3. `npm pack`: the tarball is handed over to the next job.
+- `publish`, which holds the OIDC token of npm Trusted Publishing: it installs nothing, and only runs
+  `npm publish` on this tarball (scoped public package — `publishConfig.access` in `package.json` is
+  already set to `"public"`). Trusted Publishing is configured for this package and for this workflow
+  file name on npmjs.com.
+
+The actions are pinned to a commit: a tag can be moved.
 
 Bump `version` in `package.json` before tagging — npm will reject a publish that reuses an existing
 version. `dist/` and `runtimes/` are gitignored (built fresh by CI at publish time, never committed).
