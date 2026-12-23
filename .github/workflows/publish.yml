@@ -5,31 +5,27 @@ on:
     tags:
       - 'v*'
 
+permissions:
+  contents: read
+
 jobs:
-  publish:
+  # Everything that runs code installed from npm: it cannot publish
+  build:
     runs-on: windows-latest
-    permissions:
-      contents: read
-      id-token: write # required for npm Trusted Publishing (OIDC) — no NPM_TOKEN secret needed
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The OPC Foundation's OpcNetApi/OpcNetApi.Com/OpcComRcw sources, pinned as a git submodule.
           submodules: true
 
-      - uses: actions/setup-dotnet@v6
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: '11.0.x'
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: package.json
-          # Writes an .npmrc pointing at the public npm registry. No NODE_AUTH_TOKEN needed —
-          # npm CLI >=11.5.1 exchanges this job's OIDC token (via the id-token: write permission
-          # above) for a short-lived publish credential, once Trusted Publishing is configured
-          # for this package on npmjs.com.
-          registry-url: 'https://registry.npmjs.org'
 
       - name: Install npm dependencies
         run: npm ci
@@ -48,13 +44,46 @@ jobs:
       - name: Run tests
         run: npm test
 
+      # The files of package.json's "files", as they will be published
+      - name: Pack the npm package
+        run: npm pack
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package
+          path: '*.tgz'
+          if-no-files-found: error
+          retention-days: 7
+
+  # Publishes the tarball of the previous job, and nothing else: no checkout and no `npm ci`, so that no dependency ever
+  # runs next to the right to publish. npm Trusted Publishing is configured on npmjs.com for this workflow file name.
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write # required for npm Trusted Publishing (OIDC) — no NPM_TOKEN secret needed
+
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26.x'
+          # Writes an .npmrc pointing at the public npm registry. No NODE_AUTH_TOKEN needed —
+          # npm CLI >=11.5.1 exchanges this job's OIDC token (via the id-token: write permission
+          # above) for a short-lived publish credential, once Trusted Publishing is configured
+          # for this package on npmjs.com.
+          registry-url: 'https://registry.npmjs.org'
+
       # Pre-release tags (v1.5.0-beta.0, v2.0.0-rc.1…) go to the "next" dist-tag so they never
       # become "latest"; users opt in with `npm install @oibus/opc-classic@next`.
       - name: Publish to npm
         shell: bash
         run: |
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then
-            npm publish --provenance --tag next
+            npm publish ./*.tgz --provenance --tag next
           else
-            npm publish --provenance
+            npm publish ./*.tgz --provenance
           fi
